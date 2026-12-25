@@ -7,6 +7,10 @@
 [![License](https://img.shields.io/github/license/lavluda/magiclink)](https://github.com/lavluda/magiclink/blob/main/LICENSE)
 [![Open issues](https://img.shields.io/github/issues/lavluda/magiclink)](https://github.com/lavluda/magiclink/issues)
 
+**Magic links for go.laravel.com, compatible with cesargb/laravel-magiclink.**
+
+[Install](#install) · [Quick start](#quick-start) · [Actions](#actions) · [Security](#security) · [Not supported](#not-supported) · [License](#license)
+
 Magic links for [go.laravel.com](https://go.laravel.com): links that expire, have a
 limited number of visits, and do a signed action, such as a sign-in from an e-mail.
 
@@ -14,9 +18,15 @@ It uses the `magic_links` table, the link format and the signature of the PHP pa
 [cesargb/laravel-magiclink](https://github.com/cesargb/laravel-magiclink) (MIT license),
 version 2.28. A PHP and a Go application can share the table.
 
+## Install
+
 ```sh
 go get github.com/lavluda/magiclink
 ```
+
+Requires Go 1.27 or later.
+
+## Quick start
 
 ```go
 links := magiclink.New(appKey, "") // APP_KEY and the name of the database connection
@@ -70,6 +80,8 @@ so a link with a type such as `go:login` works in Go only.
 
 This is not an official project of the PHP package and it has had no security audit.
 
+There is also a [Rust version](https://github.com/lavluda/magiclink-rs).
+
 ## Tests
 
 The tests use SQLite in memory and actions that PHP signed with a dummy key. To let PHP
@@ -79,4 +91,11 @@ open an action that Go signed, name the autoload file of a PHP project with the 
 MAGICLINK_AUTOLOAD=/path/to/vendor/autoload.php go test ./...
 ```
 
-Requires Go 1.27 or later. MIT license.
+## Contributing
+
+Bug reports and pull requests are welcome. For a large change, please
+[open an issue](https://github.com/lavluda/magiclink/issues) first. Run `go test ./...` before you send a pull request.
+
+## License
+
+[MIT](https://github.com/lavluda/magiclink/blob/main/LICENSE)
