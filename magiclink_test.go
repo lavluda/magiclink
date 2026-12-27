@@ -9,6 +9,8 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -34,9 +36,9 @@ func newApp(t *testing.T) *laraveltest.Client {
 	t.Helper()
 	app := laraveltest.New(t, laravel.Options{Drivers: []db.Driver{sqlite.Driver}},
 		laraveltest.Env(map[string]string{"DATABASE_URL": "sqlite::memory:"}))
-	// "collate nocase" compares as the usual MySQL collations do.
+	// "collate nocase" and the limit of num_visits (an unsigned tinyint) are as in MySQL.
 	if _, err := db.Exec(app.Context(), `create table magic_links (id text primary key, token text collate nocase not null,
-		action text not null, num_visits integer not null default 0, max_visits integer, available_at timestamp,
+		action text not null, num_visits integer not null default 0 check (num_visits <= 255), max_visits integer, available_at timestamp,
 		created_at timestamp, updated_at timestamp, access_code text)`); err != nil {
 		t.Fatal(err)
 	}
@@ -84,6 +86,62 @@ func TestCreateFindOpenVisit(t *testing.T) {
 	}
 	if ok, err := links.Visit(ctx, link.ID); ok || err != nil {
 		t.Errorf("a visit too many: %v, %v", ok, err)
+	}
+}
+
+func TestConcurrentVisitsKeepTheLimit(t *testing.T) {
+	ctx, links := newApp(t).Context(), magiclink.New(testKey(), "")
+	link := create(t, ctx, links, magiclink.Limits{MaxVisits: number(3)})
+	var counted atomic.Int64
+	var wg sync.WaitGroup
+	for range 20 {
+		wg.Go(func() {
+			ok, err := links.Visit(ctx, link.ID)
+			if err != nil {
+				t.Error(err)
+			}
+			if ok {
+				counted.Add(1)
+			}
+		})
+	}
+	wg.Wait()
+	if n := counted.Load(); n != 3 {
+		t.Errorf("%d visits, want 3", n)
+	}
+}
+
+// PHP ignores the overflow of num_visits for a link without a limit.
+func TestVisitWithoutLimitGoesOnWhenTheColumnIsFull(t *testing.T) {
+	ctx, links := newApp(t).Context(), magiclink.New(testKey(), "")
+	link := create(t, ctx, links, magiclink.Limits{})
+	if _, err := db.Table("magic_links").WhereEq("id", link.ID).Update(ctx, db.Values{"num_visits": 254}); err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		if ok, err := links.Visit(ctx, link.ID); !ok || err != nil {
+			t.Fatalf("visit: %v, %v", ok, err)
+		}
+	}
+	if found, err := links.Find(ctx, link.Secret()); err != nil || found.NumVisits != 255 {
+		t.Errorf("%+v, %v", found, err)
+	}
+}
+
+// PostgreSQL gives an error for a query with an id that is not a UUID, so there must be no query.
+func TestFindAsksTheDatabaseOnlyForUUIDs(t *testing.T) {
+	ctx, links := newApp(t).Context(), magiclink.New(testKey(), "")
+	id := create(t, ctx, links, magiclink.Limits{}).ID
+	if _, err := db.Exec(ctx, "drop table magic_links"); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{"x", id[1:], id + "\n", "{" + id + "}", "urn:uuid:" + id, strings.ReplaceAll(id, "-", ""), strings.Repeat("a", 36), "\x00" + id[1:]} {
+		if _, err := links.Find(ctx, bad+":token"); !errors.Is(err, magiclink.ErrNotFound) {
+			t.Errorf("Find(%q): %v", bad, err)
+		}
+	}
+	if _, err := links.Find(ctx, id+":token"); err == nil || errors.Is(err, magiclink.ErrNotFound) {
+		t.Errorf("a UUID must reach the database: %v", err)
 	}
 }
 
@@ -152,12 +210,28 @@ func TestKeys(t *testing.T) {
 			t.Errorf("Open with key %q: %v", key, err)
 		}
 	}
+	// PHP reads a base64 key without padding too.
+	padded := create(t, ctx, magiclink.New(testKey(), ""), magiclink.Limits{})
+	if _, err := magiclink.New(strings.TrimRight(testKey(), "="), "").Open(padded); err != nil {
+		t.Errorf("key without padding: %v", err)
+	}
 	link := create(t, ctx, magiclink.New("a plain text key", ""), magiclink.Limits{})
 	if _, err := magiclink.New("a plain text key", "").Open(link); err != nil {
 		t.Errorf("plain key: %v", err)
 	}
 	if _, err := magiclink.New(testKey(), "").Open(link); !errors.Is(err, magiclink.ErrSignature) {
 		t.Errorf("other key: %v", err)
+	}
+}
+
+// JSON cannot hold other bytes: the stored action would not fit its signature.
+func TestCreateRefusesInvalidUTF8(t *testing.T) {
+	ctx, links := newApp(t).Context(), magiclink.New(testKey(), "")
+	for _, action := range []magiclink.Action{{Type: "go:login", Value: "\xff"}, {Type: "\xff", Value: "42"}} {
+		if link, err := links.Create(ctx, action, magiclink.Limits{}); err == nil {
+			_, err = links.Open(link)
+			t.Errorf("Create(%q) made a link; Open: %v", action, err)
+		}
 	}
 }
 
