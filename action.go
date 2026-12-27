@@ -5,8 +5,10 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 )
 
 // Action is what a link does. The package signs both parts and does not read them.
@@ -28,6 +30,10 @@ type envelope struct {
 func (l *Links) seal(action Action) (string, error) {
 	if l.keyErr != nil {
 		return "", l.keyErr
+	}
+	// JSON would replace the invalid bytes, and then the signature is wrong.
+	if !utf8.ValidString(action.Type) || !utf8.ValidString(action.Value) {
+		return "", errors.New("magiclink: the action is not valid UTF-8")
 	}
 	out, err := json.Marshal(envelope{&action.Type, action.Value, l.sign(action)})
 	if err != nil {
@@ -67,7 +73,8 @@ func parseKey(text string) ([]byte, error) {
 	key := []byte(text)
 	if isBase64 {
 		var err error
-		if key, err = base64.StdEncoding.DecodeString(encoded); err != nil {
+		// PHP reads a key without padding too.
+		if key, err = base64.RawStdEncoding.DecodeString(strings.TrimRight(encoded, "=")); err != nil {
 			return nil, fmt.Errorf("%w: %w", ErrKey, err)
 		}
 	}

@@ -12,6 +12,7 @@ import (
 	"crypto/subtle"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 
@@ -40,6 +41,8 @@ var (
 // DefaultLifetime is the lifetime that the PHP package gives a link when the
 // caller names none. Here a zero lifetime means that the link does not expire.
 const DefaultLifetime = 72 * time.Hour
+
+var uuid = regexp.MustCompile(`^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$`)
 
 // Links makes and finds magic links.
 type Links struct {
@@ -184,7 +187,8 @@ func (l *Links) findValid(ctx context.Context, secret string) (*Link, error) {
 func (l *Links) first(ctx context.Context, secret string, where func(*db.Query) *db.Query) (*Link, error) {
 	id, rest, _ := strings.Cut(secret, ":")
 	token, _, _ := strings.Cut(rest, ":")
-	if id == "" || token == "" {
+	// PostgreSQL gives an error for a query with an id that is not a UUID.
+	if !uuid.MatchString(id) || token == "" {
 		return nil, ErrNotFound
 	}
 	link, err := where(db.Table(l.table).Select(columns...).WhereEq("id", id)).First[Link](l.db(ctx))

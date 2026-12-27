@@ -16,7 +16,9 @@ limited number of visits, and do a signed action, such as a sign-in from an e-ma
 
 It uses the `magic_links` table, the link format and the signature of the PHP package
 [cesargb/laravel-magiclink](https://github.com/cesargb/laravel-magiclink) (MIT license),
-version 2.28. A PHP and a Go application can share the table.
+versions 2.28 and 2.29. A PHP and a Go application can share the table. Use 2.29.1 or later
+in PHP: older versions have
+[known security faults](https://github.com/cesargb/laravel-magiclink/security/advisories).
 
 ## Install
 
@@ -117,6 +119,8 @@ so a link with a type such as `go:login` works in Go only.
 - `Open` returns nothing from an action before its signature is good.
 - `Visit` counts in one statement. Do the action only when it reports true, then two
   requests cannot both use the last visit.
+- This package reads and writes `available_at` in UTC. PHP uses `app.timezone`, so that must be
+  `UTC` (the default). If not, links expire hours too early or too late.
 - The token is stored as plain text, as the PHP package does. Who can read the table can
   use the links.
 - The signature covers the value and then the type, without a separator. This is the PHP
