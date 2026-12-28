@@ -9,7 +9,7 @@
 
 **Magic links for go.laravel.com, compatible with cesargb/laravel-magiclink.**
 
-[Install](#install) · [Quick start](#quick-start) · [Actions](#actions) · [Security](#security) · [Not supported](#not-supported) · [License](#license)
+[Install](#install) · [Quick start](#quick-start) · [Handler](#handler) · [Access codes](#access-codes) · [Events](#events) · [Actions](#actions) · [Security](#security) · [Not supported](#not-supported) · [License](#license)
 
 Magic links for [go.laravel.com](https://go.laravel.com): links that expire, have a
 limited number of visits, and do a signed action, such as a sign-in from an e-mail.
@@ -50,12 +50,62 @@ if ok, err := links.Visit(ctx, link.ID); err == nil && ok && action.Type == "go:
 ```
 
 `Create` keeps the old links. Delete them with `links.DeleteExpired(ctx)`, for example in
-a scheduled command.
+a scheduled command, or pass `magiclink.WithDeleteExpired()` to `New`.
+
+A zero `Lifetime` means that the link does not expire. PHP uses 72 hours when you name no
+lifetime: that is `magiclink.DefaultLifetime`.
+
+`New` also takes `WithTable(name)` and `WithTokenLength(length)`. The package `migrations`
+makes the table. Leave it out when the PHP application made the table.
+
+## Handler
+
+`Handler` answers the visits and does the actions, as the route and middleware of PHP do:
+
+```go
+h := magiclink.Handler{
+	Links: links,
+	Login: func(r *web.Request, userID string, remember bool) error {
+		user, err := findUser(r, userID)
+		if err != nil {
+			return err
+		}
+		return auth.Login(r, user, remember)
+	},
+	Actions: map[string]magiclink.ActionFunc{"go:welcome": welcome}, // your own actions
+}
+route.Get("/magiclink/{token}", h.Serve).Middleware(middleware.ThrottlePerMinute(100))
+```
+
+| PHP action | Go |
+| --- | --- |
+| `LoginAction` | `Login(userID, remember, then)`, with `then` the next action |
+| `ResponseAction` | `Redirect(to)`, `HTML(text)` |
+| `ViewAction` | `View(name, data)`; the data goes through JSON |
+| `DownloadFileAction`, `InlineFileAction` | `Download(File{...})`, `Inline(File{...})` |
+| `ControllerAction`, closures, custom actions | an entry of `Handler.Actions` |
+
+Set `Handler.Invalid` to change the answer to an invalid link, which is 403.
+
+## Access codes
+
+```go
+err := links.Protect(ctx, link, "secret")
+link, err = links.FindProtected(ctx, token, code) // ErrProtected for a wrong code
+```
+
+`Handler` asks for the code with a plain page, or with `Handler.AskCode`. As in PHP, the
+form sends the code in the address, so it can be in the access log of the server.
+
+## Events
+
+`Created`, `Visited` and `Deleted`. `DeleteExpired` deletes the links one by one when the
+application listens for `Deleted`, and with one statement when it does not.
 
 ## Actions
 
-The package signs the type and the value of an action and does not read them. Your
-application chooses the types and does the action.
+`Links` signs the type and the value of an action and does not read them. Without `Handler`,
+your application chooses the types and does the action.
 
 `Open` also checks and returns the actions that PHP signed. Their type is a PHP class,
 such as `MagicLink\Actions\LoginAction`, and their value is the `serialize()` text of the
@@ -74,9 +124,10 @@ so a link with a type such as `go:login` works in Go only.
 
 ## Not supported
 
-- Access codes: a protected link gives `ErrProtected`
-- The default route, the events and the rate limit of the PHP package
-- Another table name or token length
+- Doing an action that PHP made, such as a serialized `LoginAction` or closure: `Handler`
+  answers 419 and counts no visit
+- `magiclink:migrate` and `allowed_classes`: they concern PHP `serialize()` text only
+- PHP configuration and `MAGICLINK_*` variables: use the options and fields above
 
 This is not an official project of the PHP package and it has had no security audit.
 
@@ -90,6 +141,8 @@ open an action that Go signed, name the autoload file of a PHP project with the 
 ```sh
 MAGICLINK_AUTOLOAD=/path/to/vendor/autoload.php go test ./...
 ```
+
+Some tests also run on an empty MySQL database when `MAGICLINK_MYSQL_URL` names one.
 
 ## Contributing
 

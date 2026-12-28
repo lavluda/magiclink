@@ -17,15 +17,18 @@ import (
 
 	"go.laravel.com/date"
 	"go.laravel.com/db"
+	"go.laravel.com/event"
 	"go.laravel.com/str"
 )
+
+var columns = []string{"id", "token", "action", "num_visits", "max_visits", "available_at", "access_code"}
 
 var (
 	// ErrNotFound reports a link that does not exist, has expired, or has no
 	// visits left.
 	ErrNotFound = errors.New("magiclink: no valid link")
-	// ErrProtected reports a valid link with an access code. This package cannot
-	// check the code, so it does not open such a link.
+	// ErrProtected reports a valid link that needs an access code, or another one
+	// than the code given. See Links.FindProtected.
 	ErrProtected = errors.New("magiclink: the link needs an access code")
 	// ErrSignature reports an action that is malformed or was not signed with
 	// this key.
@@ -34,12 +37,38 @@ var (
 	ErrKey = errors.New("magiclink: the application key is missing or invalid")
 )
 
+// DefaultLifetime is the lifetime that the PHP package gives a link when the
+// caller names none. Here a zero lifetime means that the link does not expire.
+const DefaultLifetime = 72 * time.Hour
+
 // Links makes and finds magic links.
 type Links struct {
-	key        []byte
-	keyErr     error
-	connection string
+	key           []byte
+	keyErr        error
+	connection    string
+	table         string
+	tokenLength   int
+	deleteExpired bool
 }
+
+// Option changes a setting of New.
+type Option func(*Links)
+
+// WithTable names the table; the default is magic_links.
+func WithTable(name string) Option { return func(l *Links) { l.table = name } }
+
+// WithTokenLength sets the length of new tokens, from 1 to 255; the default is 64.
+// A longer one becomes 255, as in PHP. A length below 1 keeps the default.
+func WithTokenLength(length int) Option {
+	return func(l *Links) {
+		if length > 0 {
+			l.tokenLength = min(length, 255)
+		}
+	}
+}
+
+// WithDeleteExpired makes Create delete the expired links first.
+func WithDeleteExpired() Option { return func(l *Links) { l.deleteExpired = true } }
 
 // New returns the links of one application. The key is the APP_KEY of Laravel,
 // with or without "base64:". The connection names the database connection with the
@@ -47,8 +76,11 @@ type Links struct {
 //
 // A missing or invalid key is no error here: Create and Open return ErrKey, so
 // that an application without a key starts.
-func New(key, connection string) *Links {
-	l := &Links{connection: connection}
+func New(key, connection string, options ...Option) *Links {
+	l := &Links{connection: connection, table: "magic_links", tokenLength: 64}
+	for _, option := range options {
+		option(l)
+	}
 	l.key, l.keyErr = parseKey(key)
 	return l
 }
@@ -61,8 +93,9 @@ type Link struct {
 	MaxVisits   *int64     `db:"max_visits"`
 	AvailableAt *time.Time `db:"available_at"`
 	// SignedAction is the stored action. Read it with Links.Open.
-	SignedAction string  `db:"action"`
-	AccessCode   *string `db:"access_code"`
+	SignedAction string `db:"action"`
+	// AccessCode is the bcrypt hash of the access code; nil means no code.
+	AccessCode *string `db:"access_code"`
 }
 
 // Secret returns "<id>:<token>", the text that Find takes. It gives access to the
@@ -84,21 +117,26 @@ type Limits struct {
 	MaxVisits *int64
 }
 
-// Create signs the action and stores a new link for it. It does not delete old
-// links, see DeleteExpired.
+// Create signs the action and stores a new link for it, then dispatches Created.
+// It deletes the expired links only with the option WithDeleteExpired.
 func (l *Links) Create(ctx context.Context, action Action, limits Limits) (*Link, error) {
 	signed, err := l.seal(action)
 	if err != nil {
 		return nil, err
 	}
+	if l.deleteExpired {
+		if err := l.DeleteExpired(ctx); err != nil {
+			return nil, err
+		}
+	}
 	// The columns store whole seconds.
 	now := date.Now(ctx).UTC().Truncate(time.Second)
-	link := &Link{ID: str.UUID(), Token: str.Random(64), MaxVisits: limits.MaxVisits, SignedAction: signed}
+	link := &Link{ID: str.UUID(), Token: str.Random(l.tokenLength), MaxVisits: limits.MaxVisits, SignedAction: signed}
 	if limits.Lifetime != 0 {
 		until := now.Add(limits.Lifetime)
 		link.AvailableAt = &until
 	}
-	if err := db.Table("magic_links").Insert(l.db(ctx), db.Values{
+	if err := db.Table(l.table).Insert(l.db(ctx), db.Values{
 		"id":           link.ID,
 		"token":        link.Token,
 		"action":       link.SignedAction,
@@ -110,23 +148,46 @@ func (l *Links) Create(ctx context.Context, action Action, limits Limits) (*Link
 	}); err != nil {
 		return nil, fmt.Errorf("magiclink: store the link: %w", err)
 	}
+	if err := event.Dispatch(ctx, Created{Link: *link}); err != nil {
+		return nil, fmt.Errorf("magiclink: dispatch the event Created: %w", err)
+	}
 	return link, nil
 }
 
 // Find returns the valid link for the decoded last part of its URL,
-// "<id>:<token>". It does not count a visit.
+// "<id>:<token>". It does not count a visit. A link with an access code gives
+// ErrProtected, see FindProtected.
 func (l *Links) Find(ctx context.Context, secret string) (*Link, error) {
+	link, err := l.findValid(ctx, secret)
+	if err != nil {
+		return nil, err
+	}
+	if link.AccessCode != nil {
+		return nil, ErrProtected
+	}
+	return link, nil
+}
+
+// Get returns the link for "<id>:<token>", also when it has expired, has no visits
+// left or has an access code. Use Find to decide whether a visitor may use a link.
+func (l *Links) Get(ctx context.Context, secret string) (*Link, error) {
+	return l.first(ctx, secret, func(q *db.Query) *db.Query { return q })
+}
+
+func (l *Links) findValid(ctx context.Context, secret string) (*Link, error) {
+	return l.first(ctx, secret, func(q *db.Query) *db.Query {
+		return q.WhereRaw("(available_at is null or available_at >= ?)", date.Now(ctx).UTC().Truncate(time.Second)).
+			WhereRaw("(max_visits is null or max_visits > num_visits)")
+	})
+}
+
+func (l *Links) first(ctx context.Context, secret string, where func(*db.Query) *db.Query) (*Link, error) {
 	id, rest, _ := strings.Cut(secret, ":")
 	token, _, _ := strings.Cut(rest, ":")
 	if id == "" || token == "" {
 		return nil, ErrNotFound
 	}
-	link, err := db.Table("magic_links").
-		Select("id", "token", "action", "num_visits", "max_visits", "available_at", "access_code").
-		WhereEq("id", id).
-		WhereRaw("(available_at is null or available_at >= ?)", date.Now(ctx).UTC().Truncate(time.Second)).
-		WhereRaw("(max_visits is null or max_visits > num_visits)").
-		First[Link](l.db(ctx))
+	link, err := where(db.Table(l.table).Select(columns...).WhereEq("id", id)).First[Link](l.db(ctx))
 	if db.IsNotFound(err) {
 		return nil, ErrNotFound
 	}
@@ -137,33 +198,67 @@ func (l *Links) Find(ctx context.Context, secret string) (*Link, error) {
 	if subtle.ConstantTimeCompare([]byte(link.Token), []byte(token)) != 1 {
 		return nil, ErrNotFound
 	}
-	if link.AccessCode != nil {
-		return nil, ErrProtected
-	}
 	return &link, nil
 }
 
-// Visit counts one visit. It reports false when no visit was left, for example
-// because another request took the last one after Find. Do the action only when it
-// reports true, if the action must not run too often.
+// Visit counts one visit and dispatches Visited. It reports false when no visit was
+// left, for example because another request took the last one after Find. Do the
+// action only when it reports true, if the action must not run too often.
 func (l *Links) Visit(ctx context.Context, id string) (bool, error) {
-	n, err := db.Table("magic_links").
+	// The PHP column holds at most 255: the count of a link without a limit stops
+	// there, because a strict database refuses 256.
+	n, err := db.Table(l.table).
 		WhereEq("id", id).
 		WhereRaw("(max_visits is null or max_visits > num_visits)").
-		Increment(l.db(ctx), "num_visits", 1)
+		Update(l.db(ctx), db.Values{"num_visits": db.Raw(
+			"case when max_visits is null and num_visits >= 255 then num_visits else num_visits + 1 end")})
 	if err != nil {
 		return false, fmt.Errorf("magiclink: count the visit: %w", err)
 	}
-	return n > 0, nil
+	if n == 0 {
+		return false, nil
+	}
+	if err := event.Dispatch(ctx, Visited{ID: id}); err != nil {
+		return true, fmt.Errorf("magiclink: dispatch the event Visited: %w", err)
+	}
+	return true, nil
 }
 
-// DeleteExpired deletes the links that expired or have no visits left.
+// DeleteExpired deletes the links that expired or have no visits left. When the
+// application listens for Deleted, it deletes them one by one and dispatches the
+// event for each; otherwise it uses one statement.
 func (l *Links) DeleteExpired(ctx context.Context) error {
-	_, err := db.Table("magic_links").
-		WhereRaw("(available_at < ? or max_visits <= num_visits)", date.Now(ctx).UTC().Truncate(time.Second)).
-		Delete(l.db(ctx))
+	expired := db.Table(l.table).
+		WhereRaw("(available_at < ? or max_visits <= num_visits)", date.Now(ctx).UTC().Truncate(time.Second))
+	if !event.HasListeners[Deleted](ctx) {
+		if _, err := expired.Delete(l.db(ctx)); err != nil {
+			return fmt.Errorf("magiclink: delete the expired links: %w", err)
+		}
+		return nil
+	}
+	links, err := expired.Select(columns...).Get[Link](l.db(ctx))
 	if err != nil {
-		return fmt.Errorf("magiclink: delete the expired links: %w", err)
+		return fmt.Errorf("magiclink: read the expired links: %w", err)
+	}
+	for _, link := range links {
+		n, err := db.Table(l.table).WhereEq("id", link.ID).Delete(l.db(ctx))
+		if err != nil {
+			return fmt.Errorf("magiclink: delete an expired link: %w", err)
+		}
+		if n == 0 {
+			continue // another process deleted it
+		}
+		if err := event.Dispatch(ctx, Deleted{Link: link}); err != nil {
+			return fmt.Errorf("magiclink: dispatch the event Deleted: %w", err)
+		}
+	}
+	return nil
+}
+
+// DeleteAll deletes every link, also the valid ones. It dispatches no event.
+func (l *Links) DeleteAll(ctx context.Context) error {
+	if _, err := db.Table(l.table).WhereNotNull("id").Delete(l.db(ctx)); err != nil {
+		return fmt.Errorf("magiclink: delete all links: %w", err)
 	}
 	return nil
 }
