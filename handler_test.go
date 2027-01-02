@@ -8,6 +8,8 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -193,6 +195,96 @@ func TestAccessCode(t *testing.T) {
 	if l := (&magiclink.Link{AccessCode: &php}); !l.CheckCode("secret") || l.CheckCode("Secret") {
 		t.Error("a hash of PHP")
 	}
+}
+
+// The sixth try gets no answer about the code, also when it is right.
+func TestAccessCodeLimit(t *testing.T) {
+	links := magiclink.New(testKey(), "")
+	app := newSite(t, magiclink.Handler{Links: links})
+	ctx := app.Context()
+	link := store(t, ctx, links, magiclink.HTML("private"), magiclink.Limits{})
+	other := store(t, ctx, links, magiclink.HTML("other"), magiclink.Limits{})
+	for _, l := range []*magiclink.Link{link, other} {
+		if err := links.Protect(ctx, l, "secret"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	right, wrong := path(link)+"?access-code=secret", path(link)+"?access-code=wrong"
+
+	// A visitor without the whole link uses no tries of its owner.
+	for range 10 {
+		app.Get("/magiclink/" + link.ID + ":guess?access-code=wrong").AssertStatus(http.StatusForbidden)
+	}
+	// A cookie that this application did not write is no try and opens nothing.
+	forged := app.WithHeader("Cookie", "magic-link-access-code="+url.QueryEscape(link.ID+"|secret"))
+	for range 10 {
+		forged.Get(path(link)).AssertStatus(http.StatusForbidden).AssertSee("Enter access code")
+	}
+
+	// A right code clears the count.
+	for range 2 {
+		for range 4 {
+			app.Get(wrong).AssertStatus(http.StatusForbidden)
+		}
+		app.Get(right).AssertStatus(http.StatusFound)
+	}
+	for range 5 {
+		app.Get(wrong).AssertStatus(http.StatusForbidden)
+	}
+	app.Get(wrong).AssertStatus(http.StatusTooManyRequests).AssertHeader("Retry-After", "60")
+	app.Get(right).AssertStatus(http.StatusTooManyRequests)
+
+	// The cookie of a right code still opens the link, and another link has its own count.
+	app.Get(path(link)).AssertOK().AssertSee("private")
+	app.Get(path(other) + "?access-code=secret").AssertStatus(http.StatusFound)
+
+	app.Travel(time.Minute)
+	app.Get(wrong).AssertStatus(http.StatusForbidden)
+	app.Get(wrong).AssertStatus(http.StatusTooManyRequests)
+	app.Travel(5 * time.Minute)
+	app.Get(right).AssertStatus(http.StatusFound)
+}
+
+func TestAccessCodeLimitInParallel(t *testing.T) {
+	links := magiclink.New(testKey(), "")
+	app := newSite(t, magiclink.Handler{Links: links})
+	ctx := app.Context()
+	link := store(t, ctx, links, magiclink.HTML("private"), magiclink.Limits{})
+	if err := links.Protect(ctx, link, "secret"); err != nil {
+		t.Fatal(err)
+	}
+	var compared, refused atomic.Int64
+	var wg sync.WaitGroup
+	for range 40 {
+		wg.Go(func() {
+			switch res := app.Get(path(link) + "?access-code=wrong"); res.Status {
+			case http.StatusForbidden:
+				compared.Add(1)
+			case http.StatusTooManyRequests:
+				refused.Add(1)
+			default:
+				t.Errorf("status %d", res.Status)
+			}
+		})
+	}
+	wg.Wait()
+	if compared.Load() != 5 || refused.Load() != 35 {
+		t.Errorf("%d codes compared, %d refused", compared.Load(), refused.Load())
+	}
+}
+
+// The cache is a table that does not exist, so no try can be counted.
+func TestAccessCodeWithoutCache(t *testing.T) {
+	t.Setenv("CACHE_STORE", "database")
+	links := magiclink.New(testKey(), "")
+	app := newSite(t, magiclink.Handler{Links: links})
+	ctx := app.Context()
+	link := store(t, ctx, links, magiclink.HTML("private"), magiclink.Limits{})
+	if err := links.Protect(ctx, link, "secret"); err != nil {
+		t.Fatal(err)
+	}
+	app.Get(path(link) + "?access-code=secret").AssertStatus(http.StatusInternalServerError)
+	app.Get(path(link)).AssertStatus(http.StatusForbidden).AssertSee("Enter access code")
 }
 
 func TestEventsAndDeletes(t *testing.T) {

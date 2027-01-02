@@ -37,7 +37,23 @@ func (l *Link) CheckCode(code string) bool {
 }
 
 // FindProtected is Find for a link that can have an access code. It returns
-// ErrProtected when the code is wrong. Limit the number of tries of a visitor.
+// ErrProtected when the code is wrong.
+//
+// It does not limit the tries: only Handler does. Without a limit a visitor who has the
+// link can try codes until one fits, so count each try before you call FindProtected:
+//
+//	link, err := links.Get(ctx, secret)
+//	if err != nil {
+//		return err
+//	}
+//	key := "access-code:" + link.ID
+//	if _, err := rate.Attempt(ctx, key, rate.Per(5, 5*time.Minute)); err != nil {
+//		return err // too many tries, or the cache failed
+//	}
+//	link, err = links.FindProtected(ctx, secret, code)
+//
+// Call rate.Clear(ctx, key) after a right code. Use the id of the link as the key and
+// not the secret, because different secrets can name one link.
 func (l *Links) FindProtected(ctx context.Context, secret, code string) (*Link, error) {
 	link, err := l.findValid(ctx, secret)
 	if err != nil {
