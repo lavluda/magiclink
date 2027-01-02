@@ -8,8 +8,10 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"go.laravel.com/crypt"
+	"go.laravel.com/rate"
 	"go.laravel.com/web"
 )
 
@@ -17,6 +19,9 @@ const (
 	codeInput  = "access-code"
 	codeCookie = "magic-link-access-code"
 )
+
+// codeLimit is the default of the PHP package.
+var codeLimit = rate.Per(5, 5*time.Minute)
 
 // Handler answers the visits of links, as the route and the middleware of the PHP
 // package do. Register its Serve method on a GET route with a {token} parameter:
@@ -27,6 +32,12 @@ const (
 // A HEAD request, such as that of an e-mail scanner, gets 200 or 404 and counts no
 // visit. An action of an unknown type or with a wrong signature gets 419 and counts
 // no visit.
+//
+// A link takes 5 tries of its access code, and one more after each minute. Further
+// tries get 429 with Retry-After, and the code is not compared. A right code clears
+// the count, and its cookie opens the link also while the limit is reached. The count
+// is in the cache of the application, which all servers must share. When the cache
+// fails, a typed code gets 500 and is not compared.
 type Handler struct {
 	Links *Links
 	// Actions do the actions of the application, by type. They come before the
@@ -145,21 +156,32 @@ func (h Handler) checkCode(r *web.Request, link *Link) *web.Response {
 		return nil
 	}
 	typed := r.URL.Query().Get(codeInput)
-	if typed != "" && link.CheckCode(typed) {
-		sealed, err := crypt.EncryptString(r, link.ID+"|"+typed)
-		if err != nil {
+	if typed != "" {
+		// Count before the comparison, so that parallel tries cannot pass the limit.
+		key := "magiclink-access-code:" + link.ID
+		if _, err := rate.Attempt(r, key, codeLimit); err != nil {
 			return web.Fail(err)
 		}
-		return web.Redirect(r.URL.EscapedPath()).WithCookie(&http.Cookie{
-			Name: codeCookie, Value: sealed, Path: "/", HttpOnly: true, Secure: r.IsSecure(), SameSite: http.SameSiteLaxMode,
-		})
+		if link.CheckCode(typed) {
+			sealed, err := crypt.EncryptString(r, link.ID+"|"+typed)
+			if err != nil {
+				return web.Fail(err)
+			}
+			if err := rate.Clear(r, key); err != nil {
+				r.Report(err) // the code is right, so the visitor may go on
+			}
+			return web.Redirect(r.URL.EscapedPath()).WithCookie(&http.Cookie{
+				Name: codeCookie, Value: sealed, Path: "/", HttpOnly: true, Secure: r.IsSecure(), SameSite: http.SameSiteLaxMode,
+			})
+		}
 	}
 	if sealed := r.CookieValue(codeCookie); sealed != "" && typed == "" {
 		text, err := crypt.DecryptString(r, sealed)
 		if errors.Is(err, crypt.ErrMissingKey) {
 			return web.Fail(err)
 		}
-		// Another error means a cookie that this application did not write.
+		// Another error means a cookie that this application did not write. Without
+		// APP_KEY nobody can make one, so a cookie is no way to guess and is not counted.
 		if code, ok := strings.CutPrefix(text, link.ID+"|"); err == nil && ok && link.CheckCode(code) {
 			return nil
 		}

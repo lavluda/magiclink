@@ -96,6 +96,18 @@ err := links.Protect(ctx, link, "secret")
 link, err = links.FindProtected(ctx, token, code) // ErrProtected for a wrong code
 ```
 
+`FindProtected` does not limit the tries. If you call it yourself, count each try first with
+`rate.Attempt`, as its [documentation](https://pkg.go.dev/github.com/lavluda/magiclink#Links.FindProtected) shows.
+
+`Handler` limits them, as PHP does: a link takes 5 tries, and one more after each minute. Further
+tries get 429 with a `Retry-After` header, also with the right code. A right code clears the
+count, and a visitor who typed it before can still open the link.
+
+- The count is in the cache of the application (`CACHE_STORE`). Use a cache that works and that
+  all your servers share. When the cache fails, a typed code gets 500 and is not checked.
+- Anyone with the whole link can use up its tries. Others cannot.
+- PHP and Go count apart, so a link that both serve has 5 tries in each.
+
 `Handler` asks for the code with a plain page, or with `Handler.AskCode`. As in PHP, the
 form sends the code in the address, so it can be in the access log of the server.
 
