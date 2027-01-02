@@ -35,9 +35,13 @@ var codeLimit = rate.Per(5, 5*time.Minute)
 //
 // A link takes 5 tries of its access code, and one more after each minute. Further
 // tries get 429 with Retry-After, and the code is not compared. A right code clears
-// the count, and its cookie opens the link also while the limit is reached. The count
-// is in the cache of the application, which all servers must share. When the cache
-// fails, a typed code gets 500 and is not compared.
+// the count, and its cookie opens the link also while the limit is reached.
+//
+// The count is in the cache of the application. Use one that all servers share, such as
+// redis or database. The default, CACHE_STORE=memory, counts in each process and starts
+// again at a restart. With CACHE_STORE=discard there is no limit. When the cache fails, a
+// typed code gets 500 and is not compared. Do not run Serve inside db.Transaction: with
+// the database cache a rollback also undoes the count.
 type Handler struct {
 	Links *Links
 	// Actions do the actions of the application, by type. They come before the

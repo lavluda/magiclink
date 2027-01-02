@@ -20,6 +20,7 @@ import (
 	"go.laravel.com/db/mysql"
 	"go.laravel.com/db/sqlite"
 	"go.laravel.com/laraveltest"
+	"go.laravel.com/rate"
 	"go.laravel.com/routing"
 	"go.laravel.com/storage"
 	"go.laravel.com/web"
@@ -285,6 +286,36 @@ func TestAccessCodeWithoutCache(t *testing.T) {
 	}
 	app.Get(path(link) + "?access-code=secret").AssertStatus(http.StatusInternalServerError)
 	app.Get(path(link)).AssertStatus(http.StatusForbidden).AssertSee("Enter access code")
+}
+
+func TestFindProtectedExample(t *testing.T) {
+	links := magiclink.New(testKey(), "")
+	ctx := newSite(t, magiclink.Handler{Links: links}).Context()
+	open := store(t, ctx, links, magiclink.HTML(""), magiclink.Limits{})
+	link := store(t, ctx, links, magiclink.HTML(""), magiclink.Limits{})
+	if err := links.Protect(ctx, link, "secret"); err != nil {
+		t.Fatal(err)
+	}
+	try := func(times int, l *magiclink.Link, code string, want error) {
+		t.Helper()
+		for range times {
+			if _, err := findLimited(ctx, links, l.Secret(), code); !errors.Is(err, want) {
+				t.Fatalf("code %q: %v, want %v", code, err, want)
+			}
+		}
+	}
+	// A link without a code and a visit without a code use no tries.
+	try(10, open, "", nil)
+	try(10, open, "any", nil)
+	try(10, link, "", magiclink.ErrProtected)
+	// A right code clears the count.
+	try(4, link, "wrong", magiclink.ErrProtected)
+	try(1, link, "secret", nil)
+	try(5, link, "wrong", magiclink.ErrProtected)
+	_, err := findLimited(ctx, links, link.Secret(), "secret")
+	if _, ok := errors.AsType[*rate.TooManyAttemptsError](err); !ok {
+		t.Errorf("the sixth try: %v", err)
+	}
 }
 
 func TestEventsAndDeletes(t *testing.T) {

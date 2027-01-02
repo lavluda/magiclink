@@ -96,15 +96,21 @@ err := links.Protect(ctx, link, "secret")
 link, err = links.FindProtected(ctx, token, code) // ErrProtected for a wrong code
 ```
 
-`FindProtected` does not limit the tries. If you call it yourself, count each try first with
-`rate.Attempt`, as its [documentation](https://pkg.go.dev/github.com/lavluda/magiclink#Links.FindProtected) shows.
+`FindProtected` does not limit the tries. If you call it yourself, count each try first, as
+[`example_test.go`](https://github.com/lavluda/magiclink/blob/main/example_test.go) shows.
+`CheckCode` does not limit them either.
 
 `Handler` limits them, as PHP does: a link takes 5 tries, and one more after each minute. Further
 tries get 429 with a `Retry-After` header, also with the right code. A right code clears the
 count, and a visitor who typed it before can still open the link.
 
-- The count is in the cache of the application (`CACHE_STORE`). Use a cache that works and that
-  all your servers share. When the cache fails, a typed code gets 500 and is not checked.
+- The count is in the cache of the application. Use one that all servers share:
+  `CACHE_STORE=redis` or `database`.
+- The default, `memory`, counts in each process: every server gives 5 tries, and a restart gives
+  them back.
+- **With `CACHE_STORE=discard` there is no limit**, and no error tells you so.
+- When the cache fails, a typed code gets 500 and is not checked.
+- Count outside `db.Transaction`. With the `database` cache a rollback also undoes the count.
 - Anyone with the whole link can use up its tries. Others cannot.
 - PHP and Go count apart, so a link that both serve has 5 tries in each.
 
